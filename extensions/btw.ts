@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   buildSessionContext,
   createAgentSession,
@@ -38,6 +40,8 @@ import {
   type OverlayHandle,
   type OverlayOptions,
   type TUI,
+  type TuiMouseEvent,
+  type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import { loadBtwExtensionResources, readBtwExtensionSources, readBtwWorkspaceMode } from "./btw-extension-tools";
 import { createBtwSshWorkspace, type BtwSshWorkspace } from "./btw-ssh-workspace";
@@ -1009,7 +1013,7 @@ function appendPersistedTranscriptTurn(state: BtwTranscriptState, details: BtwDe
 
 function setTranscriptFailure(state: BtwTranscriptState, message: string): void {
   const turnId = state.currentTurnId ?? state.lastTurnId ?? ensureTranscriptTurn(state);
-  upsertTranscriptTextEntry(state, turnId, "assistant-text", `❌ ${message}`, false);
+  upsertTranscriptTextEntry(state, turnId, "assistant-text", `✗ ${message}`, false);
   finishTranscriptTurn(state, turnId, "failed");
 }
 
@@ -1036,21 +1040,82 @@ function getCompletedExchangeCount(entries: BtwTranscript): number {
   ).length;
 }
 
+type BtwCalmState = {
+  active: boolean;
+  thinking: boolean;
+};
+
+const CALM_PRESENTATION_EVENT = "pi-calm:presentation";
+const DEFAULT_CALM_VISIBLE_TOOLS = new Set([
+  "plan_mode_complete",
+  "TaskCreate",
+  "TaskUpdate",
+  "TaskList",
+  "TaskGet",
+  "todo",
+  "TodoWrite",
+  "TodoRead",
+]);
+
+function readCalmPreference(): BtwCalmState {
+  const prefPath = process.env.PI_CALM_PREFERENCE_PATH?.trim() || join(getAgentDir(), "calm");
+  try {
+    const raw = readFileSync(prefPath, "utf8").trim().toLowerCase();
+    if (!raw || raw === "on") {
+      return { active: true, thinking: false };
+    }
+    if (raw === "on thinking") {
+      return { active: true, thinking: true };
+    }
+    if (raw === "off") {
+      return { active: false, thinking: false };
+    }
+  } catch {
+    // No calm preference file — treat as inactive unless pi-calm emits an event.
+  }
+  return { active: false, thinking: false };
+}
+
+function isCalmVisibleTool(toolName: string): boolean {
+  if (DEFAULT_CALM_VISIBLE_TOOLS.has(toolName)) {
+    return true;
+  }
+  const extra = process.env.PI_CALM_VISIBLE_TOOLS;
+  if (!extra) {
+    return false;
+  }
+  return extra
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .includes(toolName);
+}
+
+function paintOverlayBackground(line: string, theme: ExtensionContext["ui"]["theme"]): string {
+  const bgAnsi = theme.getBgAnsi("customMessageBg");
+  if (!bgAnsi) {
+    return line;
+  }
+  const patched = line.replace(/\x1b\[(?:0?m|49m)/g, (match) => `${match}${bgAnsi}`);
+  return `${bgAnsi}${patched}\x1b[49m`;
+}
+
 function buildOverlayTranscript(
   entries: BtwTranscript,
   theme: ExtensionContext["ui"]["theme"],
   markdownTheme: MarkdownTheme,
   contentWidth: number,
+  calm: BtwCalmState = { active: false, thinking: false },
 ): string[] {
   if (entries.length === 0) {
-    return [theme.fg("dim", "No BTW thread yet. Ask a side question to start one.")];
+    return [theme.fg("muted", "No BTW thread yet. Ask a side question to start one.")];
   }
 
   const lines: string[] = [];
   const userBadge = buildTranscriptBadge(theme, "You", "userMessageBg", "accent");
-  const thinkingBadge = buildTranscriptBadge(theme, "Thinking", "toolPendingBg", "warning");
-  const toolBadge = buildTranscriptBadge(theme, "Tool", "toolPendingBg", "warning");
-  const assistantBadge = buildTranscriptBadge(theme, "Assistant", "customMessageBg", "success");
+  const thinkingBadge = buildTranscriptBadge(theme, "Thinking", "toolPendingBg", "thinkingText");
+  const toolBadge = buildTranscriptBadge(theme, "Tool", "toolPendingBg", "toolTitle");
+  const assistantBadge = buildTranscriptBadge(theme, "Assistant", "customMessageBg", "customMessageLabel");
   const separator = theme.fg("borderMuted", "────────────────────────────────────────");
   const blockIndent = BTW_BLOCK_INDENT;
   const resultIndent = blockIndent;
@@ -1107,14 +1172,20 @@ function buildOverlayTranscript(
     }
 
     if (entry.type === "user-message") {
-      pushInlineBlock(userBadge, entry.text, { blankBefore: false });
+      pushInlineBlock(userBadge, entry.text, {
+        blankBefore: false,
+        style: (line) => theme.fg("userMessageText", line),
+      });
       continue;
     }
 
     if (entry.type === "thinking") {
-      const thinkingHeader = entry.streaming ? `${thinkingBadge} ${theme.fg("warning", "▍")}` : thinkingBadge;
+      if (calm.active && !calm.thinking) {
+        continue;
+      }
+      const thinkingHeader = entry.streaming ? `${thinkingBadge} ${theme.fg("accent", "▍")}` : thinkingBadge;
       const markdownLines = new Markdown(entry.text, 0, 0, markdownTheme, {
-        color: (text: string) => theme.fg("warning", text),
+        color: (text: string) => theme.fg("thinkingText", text),
         italic: true,
       })
         .render(Math.max(1, contentWidth))
@@ -1128,30 +1199,38 @@ function buildOverlayTranscript(
     }
 
     if (entry.type === "tool-call") {
-      const toolLabel = theme.fg("warning", theme.bold(entry.toolName));
-      const argsLabel = entry.args ? theme.fg("dim", ` · ${entry.args}`) : "";
+      if (calm.active && !isCalmVisibleTool(entry.toolName)) {
+        continue;
+      }
+      const toolLabel = theme.fg("toolTitle", theme.bold(entry.toolName));
+      const argsLabel = entry.args ? theme.fg("muted", ` · ${entry.args}`) : "";
       pushInlineBlock(toolBadge, `${toolLabel}${argsLabel}`);
       continue;
     }
 
     if (entry.type === "tool-result") {
+      if (calm.active && !isCalmVisibleTool(entry.toolName)) {
+        continue;
+      }
       const resultHeaderLabel = entry.isError
         ? theme.fg("error", "↳ error")
         : entry.streaming
-          ? theme.fg("warning", "↳ streaming result")
-          : theme.fg("dim", "↳ result");
+          ? theme.fg("accent", "↳ streaming result")
+          : theme.fg("muted", "↳ result");
       const truncationLabel = entry.truncated ? theme.fg("dim", " (truncated)") : "";
       pushStackedBlock(`${resultHeaderLabel}${truncationLabel}`, entry.content, {
         blankBefore: false,
         indent: resultIndent,
-        style: (line) => (entry.isError ? theme.fg("error", line) : theme.fg("dim", line)),
+        style: (line) => (entry.isError ? theme.fg("error", line) : theme.fg("toolOutput", line)),
       });
       continue;
     }
 
     if (entry.type === "assistant-text") {
-      const assistantHeader = entry.streaming ? `${assistantBadge} ${theme.fg("warning", "▍")}` : assistantBadge;
-      const markdownLines = new Markdown(entry.text, 0, 0, markdownTheme)
+      const assistantHeader = entry.streaming ? `${assistantBadge} ${theme.fg("accent", "▍")}` : assistantBadge;
+      const markdownLines = new Markdown(entry.text, 0, 0, markdownTheme, {
+        color: (text: string) => theme.fg("customMessageText", text),
+      })
         .render(Math.max(1, contentWidth))
         .map((line) => line.replace(/\s+$/u, ""));
       pushBlankLine();
@@ -1312,7 +1391,7 @@ function buildTranscriptBadge(
   theme: ExtensionContext["ui"]["theme"],
   label: string,
   background: "userMessageBg" | "toolPendingBg" | "customMessageBg",
-  foreground: "accent" | "warning" | "success",
+  foreground: "accent" | "warning" | "success" | "thinkingText" | "toolTitle" | "customMessageLabel",
 ): string {
   return theme.bg(background, theme.fg(foreground, theme.bold(` ${label} `)));
 }
@@ -1330,13 +1409,15 @@ export class BtwOverlayComponent extends Container implements Focusable {
   private readonly getMode: () => BtwThreadMode;
   private readonly getWidthMode: () => BtwOverlayWidthMode;
   private readonly getWorkspaceLabel: () => string;
+  private readonly getTheme: () => ExtensionContext["ui"]["theme"];
+  private readonly getCalmState: () => BtwCalmState;
   private readonly onSubmitCallback: (value: string) => void;
   private readonly onDismissCallback: () => void;
   private readonly onUnfocusCallback: () => void;
   private readonly onToggleWidthCallback: () => void;
   private readonly tui: TUI;
-  private readonly theme: ExtensionContext["ui"]["theme"];
-  private readonly markdownTheme: MarkdownTheme;
+  private theme: ExtensionContext["ui"]["theme"];
+  private markdownTheme: MarkdownTheme;
   private readonly managesMouseReporting: boolean;
   private transcriptLines: string[] = [];
   private transcriptScrollOffset = 0;
@@ -1376,10 +1457,14 @@ export class BtwOverlayComponent extends Container implements Focusable {
     onUnfocus: () => void,
     onToggleWidth: () => void,
     getWorkspaceLabel: () => string = () => "local",
+    getTheme: () => ExtensionContext["ui"]["theme"] = () => theme,
+    getCalmState: () => BtwCalmState = () => ({ active: false, thinking: false }),
   ) {
     super();
     this.tui = tui;
-    this.theme = theme;
+    this.getTheme = getTheme;
+    this.getCalmState = getCalmState;
+    this.theme = getTheme();
     this.keybindings = keybindings;
     this.markdownTheme = getMarkdownTheme();
     // Fullscreen Pi owns mouse reporting for the entire terminal session. In
@@ -1489,29 +1574,33 @@ export class BtwOverlayComponent extends Container implements Focusable {
     return this.getWidthMode() === "full";
   }
 
+  private get borderColor(): "borderAccent" | "borderMuted" {
+    return this._focused ? "borderAccent" : "borderMuted";
+  }
+
   private frameLine(content: string, innerWidth: number): string {
     const truncated = truncateToWidth(content, innerWidth, "");
     const padding = Math.max(0, innerWidth - visibleWidth(truncated));
     if (this.borderless) {
       return `${truncated}${" ".repeat(padding)}`;
     }
-    return `${this.theme.fg("border", "│")}${truncated}${" ".repeat(padding)}${this.theme.fg("border", "│")}`;
+    return `${this.theme.fg(this.borderColor, "│")}${truncated}${" ".repeat(padding)}${this.theme.fg(this.borderColor, "│")}`;
   }
 
   private ruleLine(innerWidth: number): string {
     if (this.borderless) {
-      return this.theme.fg("border", "─".repeat(innerWidth));
+      return this.theme.fg("borderMuted", "─".repeat(innerWidth));
     }
-    return this.theme.fg("border", `├${"─".repeat(innerWidth)}┤`);
+    return `${this.theme.fg(this.borderColor, "├")}${this.theme.fg("borderMuted", "─".repeat(innerWidth))}${this.theme.fg(this.borderColor, "┤")}`;
   }
 
   private borderLine(innerWidth: number, edge: "top" | "bottom"): string {
     if (this.borderless) {
-      return this.theme.fg("border", "─".repeat(innerWidth));
+      return this.theme.fg(this.borderColor, "─".repeat(innerWidth));
     }
     const left = edge === "top" ? "┌" : "└";
     const right = edge === "top" ? "┐" : "┘";
-    return this.theme.fg("border", `${left}${"─".repeat(innerWidth)}${right}`);
+    return this.theme.fg(this.borderColor, `${left}${"─".repeat(innerWidth)}${right}`);
   }
 
   private wrapTranscript(innerWidth: number): string[] {
@@ -1557,6 +1646,29 @@ export class BtwOverlayComponent extends Container implements Focusable {
     }
 
     return (button & 1) === 0 ? -3 : 3;
+  }
+
+  override invalidate(): void {
+    this.theme = this.getTheme();
+    this.markdownTheme = getMarkdownTheme();
+    this.rebuildTranscriptLines();
+    super.invalidate();
+  }
+
+  override handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (event.type === "wheel") {
+      const delta = event.wheelDelta ?? 0;
+      if (delta !== 0) {
+        this.scrollTranscript(delta);
+      }
+      return { handled: true, render: true };
+    }
+
+    if (event.type === "press") {
+      return { handled: true, focus: true };
+    }
+
+    return undefined;
   }
 
   handleInput(data: string): void {
@@ -1609,14 +1721,25 @@ export class BtwOverlayComponent extends Container implements Focusable {
       if (this.borderless) {
         return `${inputLine}${" ".repeat(padding)}`;
       }
-      return `${this.theme.fg("border", "│")}${inputLine}${" ".repeat(padding)}${this.theme.fg("border", "│")}`;
+      return `${this.theme.fg(this.borderColor, "│")}${inputLine}${" ".repeat(padding)}${this.theme.fg(this.borderColor, "│")}`;
     } finally {
       this.input.focused = previousFocused;
     }
   }
 
   private fitRenderedLine(line: string, width: number): string {
-    return visibleWidth(line) > width ? truncateToWidth(line, width, "") : line;
+    const fitted = visibleWidth(line) > width ? truncateToWidth(line, width, "") : line;
+    return paintOverlayBackground(fitted, this.theme);
+  }
+
+  private formatStatusLine(status: string): string {
+    if (status.startsWith("■") || /\b(abort|error|failed)\b/i.test(status)) {
+      return this.theme.fg("warning", status);
+    }
+    if (status.startsWith("◐")) {
+      return this.theme.fg("accent", status);
+    }
+    return this.theme.fg("muted", status);
   }
 
   override render(width: number): string[] {
@@ -1671,7 +1794,7 @@ export class BtwOverlayComponent extends Container implements Focusable {
     }
 
     lines.push(this.ruleLine(innerWidth));
-    lines.push(this.frameLine(this.theme.fg("warning", this.statusTextValue.trim()), innerWidth));
+    lines.push(this.frameLine(this.formatStatusLine(this.statusTextValue.trim()), innerWidth));
     for (const row of completionRows) lines.push(this.frameLine(row, innerWidth));
     lines.push(this.inputFrameLine(dialogWidth));
     lines.push(this.frameLine(this.theme.fg("dim", this.hintsTextValue.trim()), innerWidth));
@@ -1703,16 +1826,21 @@ export class BtwOverlayComponent extends Container implements Focusable {
       this.theme,
       this.markdownTheme,
       this.contentWidth,
+      this.getCalmState(),
     );
   }
 
   refresh(): void {
+    this.theme = this.getTheme();
+    this.markdownTheme = getMarkdownTheme();
+    const calm = this.getCalmState();
     this.modeTextValue = `${getOverlayTitle(this.getMode())} · ${this.getWorkspaceLabel()} · hidden thread preserved`;
     this.modeText.setText(this.modeTextValue);
     const entries = this.readTranscriptEntries();
     const exchanges = getCompletedExchangeCount(entries);
     const active = hasStreamingTranscriptEntry(entries) ? " · streaming" : " · idle";
-    this.summaryTextValue = `${exchanges} exchange${exchanges === 1 ? "" : "s"}${active}`;
+    const calmBadge = calm.active ? (calm.thinking ? " · calm+thinking" : " · calm") : "";
+    this.summaryTextValue = `${exchanges} exchange${exchanges === 1 ? "" : "s"}${active}${calmBadge}`;
     this.summaryText.setText(this.summaryTextValue);
 
     this.rebuildTranscriptLines();
@@ -1742,6 +1870,7 @@ export default function (pi: ExtensionAPI) {
   let overlayRuntime: OverlayRuntime | null = null;
   let lastUiContext: ExtensionContext | ExtensionCommandContext | null = null;
   let activeBtwSession: BtwSessionRuntime | null = null;
+  let calmState: BtwCalmState = readCalmPreference();
   let btwLifecycleGeneration = 0;
   let btwSubmissionQueue = Promise.resolve();
   let btwSessionCreationQueue = Promise.resolve();
@@ -1866,17 +1995,25 @@ export default function (pi: ExtensionAPI) {
     applyTranscriptEvent(transcriptState, event);
 
     if (event.type === "tool_execution_start") {
-      setOverlayStatus(`⏳ running tool: ${event.toolName}`, ctx);
+      if (calmState.active && !isCalmVisibleTool(event.toolName)) {
+        setOverlayStatus("◐ Working...", ctx);
+      } else {
+        setOverlayStatus(`◐ running tool: ${event.toolName}`, ctx);
+      }
       return;
     }
 
     if (event.type === "tool_execution_end") {
-      setOverlayStatus(sessionRuntime.session.isStreaming ? `⏳ running tool: ${event.toolName}` : "⏳ streaming...", ctx);
+      if (calmState.active && !isCalmVisibleTool(event.toolName)) {
+        setOverlayStatus("◐ Working...", ctx);
+      } else {
+        setOverlayStatus(sessionRuntime.session.isStreaming ? `◐ running tool: ${event.toolName}` : "◐ streaming...", ctx);
+      }
       return;
     }
 
     if (event.type === "turn_end") {
-      setOverlayStatus("⏳ streaming...", ctx);
+      setOverlayStatus(calmState.active ? "◐ Working..." : "◐ streaming...", ctx);
       return;
     }
 
@@ -1955,10 +2092,10 @@ export default function (pi: ExtensionAPI) {
   async function dismissOrAbortOverlaySession(): Promise<void> {
     const sessionRuntime = activeBtwSession;
     if (sessionRuntime?.session.isStreaming && !sessionRuntime.abortPromise) {
-      setOverlayStatus("⏹ Aborting. Press Esc again to dismiss the BTW overlay.");
+      setOverlayStatus("■ Aborting. Press Esc again to dismiss the BTW overlay.");
       await requestBtwSessionAbort(sessionRuntime);
       if (activeBtwSession === sessionRuntime && overlayRuntime) {
-        setOverlayStatus("⏹ Aborted. Press Esc again to dismiss the BTW overlay.");
+        setOverlayStatus("■ Aborted. Press Esc again to dismiss the BTW overlay.");
       }
       return;
     }
@@ -2318,6 +2455,8 @@ export default function (pi: ExtensionAPI) {
               void toggleOverlayWidth(ctx);
             },
             () => activeBtwSession?.workspace?.label ?? "local",
+            () => (lastUiContext ?? ctx).ui.theme,
+            () => calmState,
           );
 
           overlay.focused = runtime.handle?.isFocused() ?? true;
@@ -2507,7 +2646,7 @@ export default function (pi: ExtensionAPI) {
         return true;
       }
 
-      setOverlayStatus("⏳ injecting into the main session...", ctx);
+      setOverlayStatus("◐ injecting into the main session...", ctx);
       await ensureOverlay(ctx);
 
       try {
@@ -2536,7 +2675,7 @@ export default function (pi: ExtensionAPI) {
         return true;
       }
 
-      setOverlayStatus("⏳ summarizing...", ctx);
+      setOverlayStatus("◐ summarizing...", ctx);
       await ensureOverlay(ctx);
 
       try {
@@ -2596,7 +2735,7 @@ export default function (pi: ExtensionAPI) {
     }
 
     setOverlayDraft("");
-    setOverlayStatus("⏳ streaming...", ctx);
+    setOverlayStatus("◐ streaming...", ctx);
     syncUi(ctx);
     await runBtw(cmdCtx, question, false, pendingMode);
   }
@@ -2783,7 +2922,7 @@ export default function (pi: ExtensionAPI) {
     sessionRuntime.promptQueue = previousPromptTurns.then(() => currentPromptTurn);
 
     if (session.isStreaming || sessionRuntime.abortPromise) {
-      setOverlayStatus("⏳ waiting for the current BTW turn to finish...", ctx);
+      setOverlayStatus("◐ waiting for the current BTW turn to finish...", ctx);
     }
     await previousPromptTurns;
     if (activeBtwSession !== sessionRuntime) {
@@ -2792,7 +2931,7 @@ export default function (pi: ExtensionAPI) {
     }
 
     if (sessionRuntime.abortPromise) {
-      setOverlayStatus("⏳ waiting for cancellation to finish...", ctx);
+      setOverlayStatus("◐ waiting for cancellation to finish...", ctx);
       await sessionRuntime.abortPromise;
       if (activeBtwSession !== sessionRuntime) {
         releasePromptTurn();
@@ -2806,7 +2945,7 @@ export default function (pi: ExtensionAPI) {
     }
 
     sessionRuntime.abortPromise = undefined;
-    setOverlayStatus("⏳ streaming...", ctx);
+    setOverlayStatus("◐ streaming...", ctx);
     await ensureOverlay(ctx);
 
     try {
@@ -2823,7 +2962,7 @@ export default function (pi: ExtensionAPI) {
       if (response.stopReason === "aborted") {
         const abortedTurnId = transcriptState.currentTurnId ?? transcriptState.lastTurnId;
         finishTranscriptTurn(transcriptState, abortedTurnId, "aborted");
-        setOverlayStatus("⏹ Aborted. Press Esc again to dismiss the BTW overlay.", ctx);
+        setOverlayStatus("■ Aborted. Press Esc again to dismiss the BTW overlay.", ctx);
         return;
       }
       if (response.stopReason === "error") {
@@ -3023,7 +3162,20 @@ export default function (pi: ExtensionAPI) {
     };
   });
 
+  pi.events.on(CALM_PRESENTATION_EVENT, (payload) => {
+    if (!payload || typeof payload !== "object") {
+      return;
+    }
+    const next = payload as Partial<BtwCalmState>;
+    calmState = {
+      active: Boolean(next.active),
+      thinking: Boolean(next.thinking),
+    };
+    syncUi();
+  });
+
   pi.on("session_start", async (_event, ctx) => {
+    calmState = readCalmPreference();
     await restoreThread(ctx);
   });
 
